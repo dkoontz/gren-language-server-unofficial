@@ -1,5 +1,6 @@
 [package]
 name = "gren-language-server-unofficial"
+version = "0.0.6"
 edition = "2024"
 [[bin]]
 name = "gren-language-server-unofficial"

@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "gren-language-server-unofficial"
-version = "0.0.0"
+version = "0.0.6"
 dependencies = [
  "flate2",
  "lsp-server",

@@ -14,11 +14,13 @@ default:
 # ------------------------------------------------------------------------------
 
 # Bump the extension version in every file that pins it:
-#   vscode/package.json, zed/extension.toml, zed/Cargo.toml,
-#   zed/Cargo.lock and zed/src/lib.rs.
-# Usage: just bump-version 0.0.4
+#   vscode/package.json, Cargo.toml, Cargo.lock, zed/extension.toml,
+#   zed/Cargo.toml, zed/Cargo.lock and zed/src/lib.rs.
+# Usage: just bump-version 0.0.6
 # Afterward: commit, push, then run the "Release" action on GitHub. The action
 # reads this version, creates the v<version> tag and publishes the release.
+# The language server reads the version from Cargo.toml via CARGO_PKG_VERSION,
+# so bumping Cargo.toml above is what corrects the version the server reports.
 bump-version version:
     #!/usr/bin/env sh
     set -eu
@@ -28,12 +30,16 @@ bump-version version:
         exit 1
     }
     perl -pi -e 's/^  "version": ".*",$/  "version": "{{version}}",/' vscode/package.json
+    perl -0pi -e 's/(\[package\]\nname = "gren-language-server-unofficial"\nversion = ")[^"]*(")/${1}{{version}}$2/' Cargo.toml
+    perl -0pi -e 's/(\[\[package\]\]\nname = "gren-language-server-unofficial"\nversion = ")[^"]*(")/${1}{{version}}$2/' Cargo.lock
     perl -pi -e 's/^version = ".*"$/version = "{{version}}"/' zed/extension.toml
     perl -pi -e 's/^version = ".*"$/version = "{{version}}"/' zed/Cargo.toml
     perl -0pi -e 's/(\[\[package\]\]\nname = "gren-zed-extension-unofficial"\nversion = ")[^"]*(")/${1}{{version}}$2/' zed/Cargo.lock
     perl -pi -e 's/^const VERSION: &str = ".*";$/const VERSION: \&str = "{{version}}";/' zed/src/lib.rs
     echo "bumped to $new_version:"
     grep '"version":' vscode/package.json
+    sed -n '/^\[package\]/,/^\[/p' Cargo.toml | grep '^version = '
+    sed -n '/^name = "gren-language-server-unofficial"$/,+1p' Cargo.lock | grep '^version = '
     grep '^version = ' zed/extension.toml zed/Cargo.toml
     grep '^const VERSION' zed/src/lib.rs
     echo "next: commit, push, then run the \"Release\" action on GitHub"

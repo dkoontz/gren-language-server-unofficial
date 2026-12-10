@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             capabilities: server_capabilities(),
             server_info: Some(lsp_types::ServerInfo {
                 name: "gren-language-server-unofficial".to_string(),
-                version: Some("0.0.3".to_string()),
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
             }),
         })?,
     )?;
@@ -1308,7 +1308,10 @@ fn initialize_projects_state_for_workspace_directories_into(
             project_state_to_update.modules = fully_parsed_project_modules;
         }
     }
-    eprintln!("== gren-language-server-unofficial 0.0.3 ==");
+    eprintln!(
+        "== gren-language-server-unofficial {} ==",
+        env!("CARGO_PKG_VERSION")
+    );
     eprintln!("  gren version: {gren_version}");
     for (project_path, project_state) in projects_state.iter() {
         eprintln!("  project: {}", project_path.display());

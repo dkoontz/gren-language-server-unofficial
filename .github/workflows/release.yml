@@ -22,6 +22,10 @@ jobs:
             echo "::error::$1 is '$2' but vscode/package.json is '$version'. Run 'just bump-version' locally and push."
             exit 1
           }
+          server_cargo=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "$server_cargo" = "$version" ] || fail Cargo.toml "$server_cargo"
+          server_lock=$(awk '/^name = "gren-language-server-unofficial"$/ { getline; gsub(/^version = "|"$/, ""); print; exit }' Cargo.lock)
+          [ "$server_lock" = "$version" ] || fail Cargo.lock "$server_lock"
           zed_extension=$(sed -n 's/^version = "\(.*\)"$/\1/p' zed/extension.toml)
           [ "$zed_extension" = "$version" ] || fail zed/extension.toml "$zed_extension"
           zed_cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' zed/Cargo.toml)

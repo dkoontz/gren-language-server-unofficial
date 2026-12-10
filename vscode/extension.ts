@@ -64,12 +64,24 @@ function downloadFile(url: string, dest: string): Promise<void> {
   });
 }
 
+interface ManagedServer {
+  /** Path to spawn: an absolute path, or a bare name looked up on PATH. */
+  path: string;
+  /**
+   * True when the extension owns this file: it downloaded it into
+   * globalStorage and may replace it. False for a bare PATH name or for a
+   * symlink that a developer created with `just link`.
+   */
+  managed: boolean;
+}
+
 async function ensureServerBinary(
   context: vscode.ExtensionContext,
-): Promise<string> {
+  forceDownload: boolean,
+): Promise<ManagedServer> {
   const target = getTarget();
   if (!target) {
-    return "gren-language-server-unofficial";
+    return { path: "gren-language-server-unofficial", managed: false };
   }
 
   const version: string = context.extension.packageJSON.version;
@@ -78,11 +90,23 @@ async function ensureServerBinary(
   const binaryPath = path.join(storageDir, binaryName);
   const versionPath = path.join(storageDir, "version");
 
-  if (fs.existsSync(binaryPath) && fs.existsSync(versionPath)) {
+  // lstat, not existsSync: a symlink left by `just link` may dangle when the
+  // local build is missing, and it must still be recognised as a symlink.
+  const binaryStat = fs.lstatSync(binaryPath, { throwIfNoEntry: false });
+  const binaryExists = binaryStat !== undefined;
+  const isSymlink = binaryStat?.isSymbolicLink() ?? false;
+
+  if (!forceDownload && binaryExists && fs.existsSync(versionPath)) {
     const storedVersion = fs.readFileSync(versionPath, "utf-8").trim();
     if (storedVersion === version) {
-      return binaryPath;
+      return { path: binaryPath, managed: !isSymlink };
     }
+  }
+
+  // A developer linked a local build with `just link`. Replacing it would
+  // break their loop, so leave it alone and let the caller report the version.
+  if (isSymlink) {
+    return { path: binaryPath, managed: false };
   }
 
   fs.mkdirSync(storageDir, { recursive: true });
@@ -94,7 +118,12 @@ async function ensureServerBinary(
   try {
     await downloadFile(url, archivePath);
   } catch {
-    return "gren-language-server-unofficial";
+    // Keep a working copy rather than falling back to PATH on a failed
+    // re-download.
+    if (binaryExists) {
+      return { path: binaryPath, managed: true };
+    }
+    return { path: "gren-language-server-unofficial", managed: false };
   }
 
   if (target.includes("windows")) {
@@ -117,7 +146,101 @@ async function ensureServerBinary(
   } catch {}
   fs.writeFileSync(versionPath, version);
 
-  return binaryPath;
+  return { path: binaryPath, managed: true };
+}
+
+async function stopLanguageClient(): Promise<void> {
+  const runningClient = client;
+  client = null;
+  await runningClient?.stop();
+}
+
+async function startLanguageClient(serverPath: string): Promise<void> {
+  const serverOptions: ServerOptions = async () => {
+    return child_process.spawn(serverPath, []);
+  };
+  const clientOptions: LanguageClientOptions = {
+    diagnosticCollectionName: "gren",
+    documentSelector: [
+      {
+        scheme: "file",
+        language: "gren",
+      },
+      {
+        scheme: "file",
+        language: "json",
+      },
+      {
+        scheme: "gren-pkg",
+        language: "gren",
+      },
+    ],
+    synchronize: {
+      fileEvents: vscode.workspace.createFileSystemWatcher(
+        "**/{gren.json,*.gren}",
+      ),
+      // documentation says this is deprecated but how else
+      // would you get the client to ping on configuration changes?
+      configurationSection: "gren-language-server-unofficial",
+    },
+    // technically not necessary but saves an unnecessary roundtrip
+    initializationOptions: getSettings(
+      vscode.workspace
+        .getConfiguration()
+        .get<IClientSettings>("gren-language-server-unofficial"),
+    ),
+  };
+  const newClient = new LanguageClient(
+    "gren-language-server-unofficial",
+    "gren",
+    serverOptions,
+    clientOptions,
+  );
+  client = newClient;
+  await newClient.start();
+}
+
+/**
+ * Start the language server, then confirm it is the version this extension
+ * shipped with.
+ *
+ * The cached download is keyed by a `version` file the extension writes
+ * itself, so the only trustworthy source is the running server: it reports
+ * its own version in the LSP `initialize` response (`serverInfo.version`).
+ * The server has no `--version` flag, so the check cannot run before the
+ * handshake.
+ *
+ * On a mismatch the cached copy is discarded, the expected release is
+ * downloaded again, and the server is restarted. The repair runs at most
+ * once, so a wrong release cannot loop.
+ */
+async function startVerifiedLanguageClient(
+  context: vscode.ExtensionContext,
+): Promise<void> {
+  const expectedVersion: string = context.extension.packageJSON.version;
+  let server: ManagedServer = await ensureServerBinary(context, false);
+  let didAttemptRepair = false;
+
+  while (true) {
+    await startLanguageClient(server.path);
+
+    const reportedVersion = client?.initializeResult?.serverInfo?.version;
+    if (reportedVersion === undefined || reportedVersion === expectedVersion) {
+      return;
+    }
+
+    if (!server.managed || didAttemptRepair) {
+      vscode.window.showWarningMessage(
+        `gren: the language server reports version ${reportedVersion} but this extension expects ${expectedVersion}. ` +
+          `Point the extension at a matching build, or remove the server and reload the window.`,
+      );
+      return;
+    }
+
+    didAttemptRepair = true;
+    await stopLanguageClient();
+    server = await ensureServerBinary(context, true);
+  }
 }
 
 class GrenPkgContentProvider implements vscode.TextDocumentContentProvider {
@@ -212,10 +335,8 @@ export async function activate(
 ): Promise<void> {
   context.subscriptions.push(
     vscode.commands.registerCommand("gren.commands.restart", async () => {
-      if (client !== null) {
-        await client.stop();
-        await client.start();
-      }
+      await stopLanguageClient();
+      await startVerifiedLanguageClient(context);
     }),
   );
 
@@ -226,49 +347,7 @@ export async function activate(
     ),
   );
 
-  const languageServerExecutableName = await ensureServerBinary(context);
-
-  const serverOptions: ServerOptions = async () => {
-    return child_process.spawn(languageServerExecutableName, []);
-  };
-  const clientOptions: LanguageClientOptions = {
-    diagnosticCollectionName: "gren",
-    documentSelector: [
-      {
-        scheme: "file",
-        language: "gren",
-      },
-      {
-        scheme: "file",
-        language: "json",
-      },
-      {
-        scheme: "gren-pkg",
-        language: "gren",
-      },
-    ],
-    synchronize: {
-      fileEvents: vscode.workspace.createFileSystemWatcher(
-        "**/{gren.json,*.gren}",
-      ),
-      // documentation says this is deprecated but how else
-      // would you get the client to ping on configuration changes?
-      configurationSection: "gren-language-server-unofficial",
-    },
-    // technically not necessary but saves an unnecessary roundtrip
-    initializationOptions: getSettings(
-      vscode.workspace
-        .getConfiguration()
-        .get<IClientSettings>("gren-language-server-unofficial"),
-    ),
-  };
-  client = new LanguageClient(
-    "gren-language-server-unofficial",
-    "gren",
-    serverOptions,
-    clientOptions,
-  );
-  await client.start();
+  await startVerifiedLanguageClient(context);
 }
 function getSettings(config: IClientSettings | undefined): object {
   return config
